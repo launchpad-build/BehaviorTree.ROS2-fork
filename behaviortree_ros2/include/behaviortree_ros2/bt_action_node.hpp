@@ -17,8 +17,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <future>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #include <rclcpp/allocator/allocator_common.hpp>
@@ -191,6 +193,12 @@ public:
   void setActionName(const std::string& action_name);
 
 protected:
+  // Per-send result remains available after halt, before feedback and after server expiry.
+  std::shared_future<WrappedResult> goalResultFuture() const
+  {
+    return callback_state_ ? callback_state_->result_future : std::shared_future<WrappedResult>{};
+  }
+
   struct ActionClientInstance
   {
     ActionClientInstance(std::shared_ptr<rclcpp::Node> node,
@@ -249,6 +257,9 @@ private:
     RosActionNode* owner;
     std::vector<std::shared_ptr<const Feedback>> feedback;
     std::optional<WrappedResult> result;
+    std::promise<WrappedResult> result_promise;
+    std::shared_future<WrappedResult> result_future = result_promise.get_future().share();
+    bool result_delivered = false;
     typename GoalHandle::WeakPtr accepted_handle;
     bool cancel_on_accept = false;
   };
@@ -495,6 +506,11 @@ inline NodeStatus RosActionNode<T>::tick()
     goal_options.result_callback = [state = callback_state_](const WrappedResult& result) {
       std::lock_guard<std::mutex> lock(state->mutex);
       state->result = result;
+      if(!state->result_delivered)
+      {
+        state->result_promise.set_value(result);
+        state->result_delivered = true;
+      }
       if(state->owner)
       {
         state->owner->emitWakeUpSignal();
@@ -507,6 +523,13 @@ inline NodeStatus RosActionNode<T>::tick()
           if(!handle)
           {
             RCLCPP_ERROR(log, "Goal was rejected by server");
+            std::lock_guard<std::mutex> lock(state->mutex);
+            if(!state->result_delivered)
+            {
+              state->result_promise.set_exception(
+                  std::make_exception_ptr(std::runtime_error("Goal was rejected by server")));
+              state->result_delivered = true;
+            }
           }
           else
           {

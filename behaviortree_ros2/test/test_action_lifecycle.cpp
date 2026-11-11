@@ -18,7 +18,7 @@ using ClientEntity = rclcpp_action::ClientBase::EntityType;
 
 namespace
 {
-enum GoalMode { IMMEDIATE, HOLD, DELAY_CANCEL, DELAY_ACCEPT, REJECT_CANCEL };
+enum GoalMode { IMMEDIATE, HOLD, DELAY_CANCEL, DELAY_ACCEPT, REJECT_CANCEL, REJECT_GOAL };
 
 // Wait only at the ROS boundary; a stopped action never receives extra tree ticks.
 template <class Predicate>
@@ -42,6 +42,8 @@ public:
     server_ = rclcpp_action::create_server<Sleep>(
         node, name,
         [this](const auto&, const auto goal) {
+          if(goal->msec_timeout == REJECT_GOAL)
+            return rclcpp_action::GoalResponse::REJECT;
           if(goal->msec_timeout == DELAY_ACCEPT)
           {
             response_pending = true;
@@ -156,6 +158,7 @@ public:
 
   bool setGoal(Goal& goal) override
   {
+    result_future = goalResultFuture();
     goal.msec_timeout = mode;
     return true;
   }
@@ -203,6 +206,7 @@ public:
   std::atomic<int> results{0}, failures{0}, feedbacks{0};
   std::atomic<BT::ActionNodeErrorCode> last_error{BT::INVALID_GOAL};
   std::atomic<bool> hooks_on_tick_thread{true};
+  std::shared_future<WrappedResult> result_future;
 
 private:
   std::thread::id tick_thread_;
@@ -308,13 +312,16 @@ TEST_F(ActionLifecycle, TerminalGoalWithoutResultCallbackFailsAfterGracePeriod)
   EXPECT_EQ(server_->cancel_requests, 0);
 }
 
-TEST_F(ActionLifecycle, CompletedGoalCanBeHaltedBeforeTheNextTreeTick)
+TEST_F(ExpiredResultLifecycle, CompletedGoalCanBeHaltedBeforeTheNextTreeTick)
 {
   ASSERT_EQ(action_->executeTick(), BT::NodeStatus::RUNNING);
   ASSERT_TRUE(server_->waitForTerminal(0));
   ASSERT_TRUE(wake_up_->waitFor(2s));
   ASSERT_NO_THROW(action_->haltAndReset());
   EXPECT_EQ(server_->cancel_requests, 0);
+  ASSERT_TRUE(server_->waitForResultExpiration(0));
+  ASSERT_EQ(action_->result_future.wait_for(0ms), std::future_status::ready);
+  EXPECT_EQ(action_->result_future.get().code, rclcpp_action::ResultCode::SUCCEEDED);
 }
 
 TEST_F(ActionLifecycle, FeedbackAfterRejectedCancellationDoesNotWakeCompletedNode)
@@ -368,6 +375,9 @@ TEST_F(ActionLifecycle, AcceptanceAfterHaltStillCancelsTheAcceptedGoal)
   server_->release_response.set_value();
   // A stopped node receives no more ticks or test-supplied callback pumping.
   ASSERT_TRUE(server_->waitForTerminal(0));
+  ASSERT_EQ(action_->result_future.wait_for(1s), std::future_status::ready);
+  EXPECT_EQ(action_->result_future.get().code, rclcpp_action::ResultCode::CANCELED);
+  EXPECT_EQ(action_->result_future.get().goal_id, server_->goalId(0));
   EXPECT_EQ(server_->cancel_requests, 1);
   EXPECT_EQ(action_->results, 0);
   EXPECT_EQ(action_->failures, 0);
@@ -385,6 +395,16 @@ TEST_F(ActionLifecycle, AcceptanceAfterGoalTimeoutStillCancelsTheAcceptedGoal)
   EXPECT_EQ(server_->cancel_requests, 1);
   EXPECT_EQ(action_->results, 0);
   EXPECT_EQ(action_->failures, 1);
+}
+
+TEST_F(ActionLifecycle, RejectedGoalCompletesItsResultFutureWithFailure)
+{
+  action_->mode = REJECT_GOAL;
+  ASSERT_EQ(action_->executeTick(), BT::NodeStatus::RUNNING);
+  ASSERT_EQ(action_->result_future.wait_for(1s), std::future_status::ready);
+  EXPECT_THROW(action_->result_future.get(), std::runtime_error);
+  EXPECT_EQ(tickToTerminal(), BT::NodeStatus::FAILURE);
+  EXPECT_EQ(action_->last_error, BT::GOAL_REJECTED_BY_SERVER);
 }
 
 }  // namespace
