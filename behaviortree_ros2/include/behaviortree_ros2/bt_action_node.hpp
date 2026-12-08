@@ -208,6 +208,14 @@ protected:
     return rclcpp::Clock(RCL_ROS_TIME).now();
   }
 
+  /// The result of the last goal, as the server sent it. onFailure(ACTION_ABORTED) does not get it,
+  /// but an aborted goal still carries the server's result (e.g. the reason it aborted).
+  /// Empty (result == nullptr) until a result arrives; reset when a new goal is sent.
+  const WrappedResult& lastResult() const
+  {
+    return result_;
+  }
+
   using ClientsRegistry =
       std::unordered_map<std::string, std::weak_ptr<ActionClientInstance>>;
   // contains the fully-qualified name of the node and the name of the client
